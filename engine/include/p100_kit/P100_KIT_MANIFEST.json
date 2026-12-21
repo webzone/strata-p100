@@ -1,0 +1,29 @@
+{
+  "commit": "7e42fe7dfc3624b7dea157d3ea3acbd43c0c0194",
+  "dirty": false,
+  "files": {
+    "LICENSE": "4475617992570d9296377d68ec36762a0b37e607553f6f88dcb72b7075e7afe5",
+    "README.md": "7bdd4b331a103bd808971144290b0ae6e92fb361b76ce31b63ec1a9e093f0fa8",
+    "attn/hfma2_decode_attn.cuh": "d9909ec0d7b8a5241f6acbbd265695ab844a325ae8af7bdaca151739b17702d9",
+    "core/arch.h": "2c002ada10c0033daaa2e3a8ca7fd50ccb0d95bb7a99dc2d7f1afcd1d926f246",
+    "core/math_intrinsics.h": "2ab8bd6775da9be577fecccea9c79366eeeafd1811bd5c82696ffd5e6dae0da7",
+    "core/warp_ops.h": "257ed0912f0b6df29965f1a89089f973761d5c915ecc26af46596cb2279d4607",
+    "gemm/bf16_compat.cuh": "24b3afa717062f9e4b0b36fdb1d7bb4912aa31093b1d78d5e640f85563b709df",
+    "gemm/splitk_reduce.cuh": "0737d4cff94c6dc6fc081779611fc9293daa890f0329a9ec3a1ca1e5360a11d1",
+    "p100_attn.cuh": "31a9daa371a3170884f23721da3c4691812a663af125ac1943f13eec8ef2005e",
+    "p100_gemm_epilogue.cuh": "fa8e14a8ca0764a6a9fbd9bbe7ed0aa1f089176860602a33ff8b0c17a9772902",
+    "p100_gguf_dot.cuh": "674600c5553bd5fee466ffba69c9a7f28d1f1d900c836a49fb37a68031a1326b",
+    "p100_planar.cuh": "16a71712cfd81923564ecbacde5e3809a36456c542b5d0dbdb1cbeb8463c523f",
+    "p100_primitives.h": "c7471bdee9df14ff3479f1dc8deeb92b3625e5abe8c11c4a9b1ef97ed1b807d4",
+    "quant/gguf_blocks.h": "f4bfc33b6495dfca5d474a38df94f6bb09c0d4ef8fe302f5b72dcdbbe2e9f115",
+    "quant/gguf_xmad_mmvq.cuh": "cc06a6496780c5f237d478f941b06d75b44883f0b941b4508cc374b821d330b6",
+    "quant/planar_hfma2_gemv.cuh": "4e9669f33c57664b0b6005a66f642aa605b0310eb379f9f864f060d36594cd43",
+    "quant/planar_layout.h": "edc053cfc17053e30cdb99837ade9475177fe326de4ab706065680d720601575",
+    "quant/planar_repack.cuh": "547924167da2716542c468fd1e2dcd9654421e6d92ce244519fec394d9a4b23b",
+    "version.h": "a3779481f505e58d38255851b8559d9c83984dc5b2a62188ca73497ded0b0eec"
+  },
+  "schema": 1,
+  "tag": "v0.1.0",
+  "upstream_repo": "p100-kit",
+  "version": "0.1.0"
+}
