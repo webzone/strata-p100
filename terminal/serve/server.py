@@ -8002,7 +8002,8 @@ def make_handler(svc: Service):
         def _cors(self):
             """#321: CORS headers for an API path (/v1/*) and an origin the config lists in cors_origins - nothing
             otherwise, so a browser keeps every other page away from the API, /settings, /unload and the MCP tools."""
-            if not svc.cors_origins or not self.path.split("?")[0].startswith("/v1/"):
+            path_only = self.path.split("?")[0]
+            if not svc.cors_origins or not (path_only.startswith("/v1/") or path_only.startswith("/metrics")):
                 return
             origin = (self.headers.get("Origin") or "").rstrip("/")
             if "*" in svc.cors_origins:
@@ -8164,6 +8165,7 @@ def make_handler(svc: Service):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
+                    self._cors()
                     self.end_headers()
                     self.wfile.write(body)
                 return
@@ -8175,6 +8177,7 @@ def make_handler(svc: Service):
                         self.send_response(200)
                         self.send_header("Content-Type", prometheus.CONTENT_TYPE)
                         self.send_header("Content-Length", str(len(body)))
+                        self._cors()
                         self.end_headers()
                         self.wfile.write(body)
                     return

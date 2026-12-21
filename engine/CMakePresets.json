@@ -41,6 +41,31 @@
       }
     },
     {
+      "name": "cuda-p100",
+      "displayName": "Tesla P100 (sm_60, CUDA 12.x, default geometry)",
+      "description": "Builds Strata for real Pascal GP100 (sm_60) with p100-kit Layer-1 kernels enabled via STRATA_EXPERIMENTAL_SM60=ON. Requires CUDA 12.x (CUDA 12.9 tested).",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATA_ENABLE_CUDA": "ON",
+        "STRATA_BUILD_TESTS": "OFF",
+        "STRATA_NATIVE_EXPERTS": "ON",
+        "STRATA_Q6K_EXPERTS": "ON",
+        "STRATA_EXPERIMENTAL_SM60": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "60"
+      }
+    },
+    {
+      "name": "cuda-p100-q4lite",
+      "displayName": "Tesla P100 (sm_60, CUDA 12.x, Qwen4-35B-A3B q4_lite)",
+      "description": "Builds Strata q4_lite geometry for Qwen4-35B-A3B on Tesla P100 (sm_60) with p100-kit Layer-1 kernels. Requires CUDA 12.x.",
+      "inherits": "cuda-p100",
+      "cacheVariables": {
+        "STRATA_GEOMETRY": "q4_lite"
+      }
+    },
+    {
       "name": "hip-compile",
       "displayName": "HIP compile-only (the release flags of packaging/build_hip_linux.sh, no tests)",
       "description": "Builds the strata target for gfx1100 and gfx1201 with ROCm's hipcc. A release build links no ggml; if hipcc is not on PATH pass -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++.",
@@ -60,6 +85,8 @@
     { "name": "cpu-check", "configurePreset": "cpu-check", "jobs": 0 },
     { "name": "cpu-check-native", "configurePreset": "cpu-check-native", "jobs": 0 },
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
+    { "name": "cuda-p100", "configurePreset": "cuda-p100", "targets": ["strata"], "jobs": 0 },
+    { "name": "cuda-p100-q4lite", "configurePreset": "cuda-p100-q4lite", "targets": ["strata"], "jobs": 0 },
     { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 }
   ],
   "testPresets": [

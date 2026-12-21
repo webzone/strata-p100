@@ -1,0 +1,16 @@
+[Unit]
+Description=Strata P100 Local LLM Service (strata-p100)
+After=network-online.target hpz-ecfan-gpu-fan.service hpz-ecfan-clock-cap.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=adminadmin
+WorkingDirectory=/home/adminadmin/strata-p100
+ExecStart=/home/adminadmin/strata-p100/deploy/hpz440/run-qwen4-p100.sh
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

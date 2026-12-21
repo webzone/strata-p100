@@ -35,6 +35,9 @@
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #endif
 #include "s26_tsum.cuh"
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+#include "p100_kit/p100_gguf_dot.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -9084,6 +9087,9 @@ __global__ void __launch_bounds__(128) native_down_wmma_iq3s_r97_kernel(
 }
 #include "moe_wmma_kq_exact_hip.cuh"
 #endif
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+#include "kq_expert_p100.cuh"
+#endif
 
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
@@ -9219,6 +9225,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     const bool v1 = g_grouped_v1;
     const int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    if (!v1 && !nib_layout(L) && g_exp_phase == 0 &&
+        kq_p100_exp::launch_pair(L, gy, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, hq, out)) {
+        check("native_expert_grouped (kq_p100)");
+        return;
+    }
+#endif
     // gu_sub16_rows: launch_gu takes the 16-row (16-lane) kernel only for a split format whose rows have exactly 80 calls
     // (native_gu_multi_kernel: xb == 80 && nb * ipb == 80); every other row shape runs its full-warp rows, 8 a block, in
     // ONE pass over blockIdx.x, so a 16-row grid there computed only rows 0 .. n_ff - 1 (the gate) and never the up rows.

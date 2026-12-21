@@ -1,3 +1,20 @@
+# Strata for NVIDIA Tesla P100 (`sm_60`)
+
+**Source version: upstream main `69332f62e` (`v0.2.36.1`, engine `0.1.88`)** + vendored **`p100-kit v0.1.0`** (`engine/include/p100_kit`).
+See [docs/P100.md](docs/P100.md) for architecture, build presets, P100 switches, and `hpz440` deployment profiles.
+
+## Hub-and-Spoke P100 Stack
+
+- **Layer 1 Hub ([webzone/p100-kit](https://github.com/webzone/p100-kit)):** Standalone, zero-dependency GP100 (`sm_60`, CUDA 12.x) hardware kit: `PRMT+XMAD` `dp4a`, zero-spill quarter-block XMAD GGUF MMVQ (`Q8_0`/`Q4_0`/`IQ4_NL`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`), planar `Q8_P`/`Q4_P` 18.7 TFLOPS `HFMA2` GEMV, `BF16->FP16` + Split-K epilogues, and `HFMA2` Split-K int8 FlashDecoding.
+- **Layer 2 Spoke (`strata-p100`, branch `p100`):** Consumes `p100-kit` with manifest drift verification (`python3 tools/verify_p100_kit.py --dir engine/include/p100_kit`).
+  - Bit-exact `p100::dp4a_xmad` replaces slow `vmad.s32` globally on `sm_60` (`dp4a.hpp`).
+  - Opt-in `STRATA_KQ_DENSE_P100=1` (SMEM-staged XMAD dense MMVQ), `STRATA_KQ_EXPERT_P100=1` (fused XMAD grouped MoE), and `STRATA_Q8_SM60_HFMA2=1` (direct FP32 planar `Q8_P` `HFMA2` GEMV).
+  - CMake presets `cuda-p100` and `cuda-p100-q4lite` (CUDA 12.x required; CUDA 13+ rejected cleanly).
+  - `/metrics` and `/metrics/prometheus` CORS headers aligned with `cors_origins`.
+  - Ready-to-use `hpz440` deployment templates under [deploy/hpz440/](deploy/hpz440/README.md).
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">

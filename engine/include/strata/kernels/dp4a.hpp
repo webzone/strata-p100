@@ -12,13 +12,13 @@
 
 #if defined(STRATA_HIP_GFX906)
 #include <cuda_runtime.h>   // the HIP compat layer: __dp4a, __nanosleep
+#elif defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_DP4A_VMAD)
+#include "p100_kit/core/math_intrinsics.h"
 #endif
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 610)
 
-// Software form for sm_60 and older: four chained PTX `vmad` instructions, one per byte lane.  vmad with the .s32 types and a byte
-// selector (.b0 .. .b3) sign-extends the selected bytes of both sources, multiplies, and adds the third operand modulo 2^32 (no .sat).
-// Each lane is its own single-instruction asm statement, so an output register may share a register with any input without harm.
+// Software fallback for sm_60 and older: four chained PTX `vmad` instructions (kept for -DSTRATA_DP4A_VMAD A/B).
 __device__ __forceinline__ int strata_dp4a(const int a, const int b, const int c) {
     int r;
     asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
@@ -27,7 +27,12 @@ __device__ __forceinline__ int strata_dp4a(const int a, const int b, const int c
     asm("vmad.s32.s32.s32 %0, %1.b3, %2.b3, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(r));
     return r;
 }
+#if defined(STRATA_DP4A_VMAD)
 #define STRATA_DP4A(a, b, c) strata_dp4a((a), (b), (c))
+#else
+// Default on GP100 (sm_60): Layer-1 p100-kit PRMT sign-extend + 4x full-rate 16-bit XMAD (bit-exact mod 2^32).
+#define STRATA_DP4A(a, b, c) p100::dp4a_xmad((a), (b), (c))
+#endif
 
 #else
 

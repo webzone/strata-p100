@@ -48,6 +48,10 @@
 #if !defined(STRATA_HIP_GFX906)
 #include "q8_1_il.cuh"
 #endif
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+#include "p100_kit/p100_gguf_dot.cuh"
+#include "p100_kit/p100_planar.cuh"
+#endif
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
@@ -3525,6 +3529,9 @@ int q8_inplace_min_out() {
 #if !defined(__HIPCC__)
 #include "q8_sm60.cuh"
 #endif
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+#include "kq_dense_p100.cuh"
+#endif
 
 // ============================ STRATA_Q8_PACKED=1: the packed Q8_0 decode layout (opt-in) ============================
 //
@@ -5011,6 +5018,14 @@ void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
         validate_pointer(scratch_q8_1);
         validate_pointer(y);
         validate_stream(stream);
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+        const auto& found = q8_packed_registry().at(weights);
+        if (found.n_in == n_in && found.n_out == n_out &&
+            kq_p100::launch_q8_packed_hfma2_f32(found.qs, found.d, x, y, n_in, n_out, ncols, stream)) {
+            launch_check();
+            return;
+        }
+#endif
         native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
         native_q8_0_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
         return;
@@ -5160,6 +5175,21 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         return;
     }
     strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the multi-column MMVQ kernels
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    if (kq_p100::will_take(ggml_type, n_out)) {
+        const bool packed_q8 = (ggml_type == 8) && !q8_packed_registry().empty() && q8_packed_registry().count(weights);
+        if (!packed_q8) {
+            validate_pointer(weights);
+            validate_pointer(x_q8_1);
+            validate_pointer(y);
+            validate_stream(stream);
+            if (kq_p100::launch_by_type(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+                launch_check();
+                return;
+            }
+        }
+    }
+#endif
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -5693,6 +5723,9 @@ bool il_arch_ok() {
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    if (g_tune_rows == 0 && kq_p100::will_take(ggml_type, n_out)) return false;
+#endif
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
     if (g_tune_rows == 0 && n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&

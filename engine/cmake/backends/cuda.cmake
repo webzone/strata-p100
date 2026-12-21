@@ -77,9 +77,18 @@ macro(strata_cuda_toolchain)
     endif()
   endforeach()
   if(STRATA_EXPERIMENTAL_SM60)
+    if(CUDAToolkit_VERSION_MAJOR GREATER_EQUAL 13)
+      message(FATAL_ERROR "STRATA_EXPERIMENTAL_SM60 requires CUDA 12.x (tested: CUDA 12.9). CUDA ${CUDAToolkit_VERSION} dropped sm_60 support.")
+    endif()
     # every target sees it: the Pascal / Volta code paths (the Volta prompt attention, PR #600) are compiled into this
     # build only, so the ready-made engine (sm_75+) keeps exactly the code it had
     add_compile_definitions(STRATA_EXPERIMENTAL_SM60=1)
+    option(STRATA_SM60_L1_GLOBAL "sm_60: enable -Xptxas=-dlcm=ca on native_mmvq.cu and iq_kernels.cu (opt-in)" OFF)
+    if(STRATA_SM60_L1_GLOBAL)
+      set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/iq_kernels.cu
+                                  PROPERTIES COMPILE_OPTIONS "-Xptxas=-dlcm=ca")
+      message(STATUS "Strata: STRATA_SM60_L1_GLOBAL=ON (-Xptxas=-dlcm=ca on native_mmvq.cu, iq_kernels.cu)")
+    endif()
   endif()
   if(STRATA_BW_Q4_BUILD)
     add_compile_definitions(STRATA_BW_Q4_BUILD=1)

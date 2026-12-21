@@ -1,0 +1,53 @@
+{
+  "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+  "display_name": "Qwen4-35B-A3B UD-Q4_K_XL (strata-p100)",
+  "exe": "@STRATA_DIR@/engine/build/cuda-p100-q4lite/strata",
+  "cwd": "@STRATA_DIR@",
+  "tokenizer": "@DATA_DIR@/packs/ud-q4kxl",
+  "log": "@DATA_DIR@/strata-p100.log",
+  "host": "0.0.0.0",
+  "port": 8080,
+  "api_key": "",
+  "allowed_hosts": [".local", "hpz440", "hpz440.tail13da15.ts.net"],
+  "cors_origins": ["*"],
+  "reasoning_effort": "high",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "CUDA_VISIBLE_DEVICES": "0",
+    "STRATA_KQ_DENSE_P100": "1",
+    "STRATA_KQ_EXPERT_P100": "1",
+    "STRATA_Q8_INPLACE": "1",
+    "STRATA_Q8_SM60": "1",
+    "STRATA_Q8_SM60_HFMA2": "1"
+  },
+  "args": [
+    "--model", "@DATA_DIR@/models/qwen4-35b-a3b-ud-q4kxl-trunk40.gguf",
+    "--pack", "@DATA_DIR@/packs/ud-q4kxl",
+    "--ple", "@DATA_DIR@/models/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+    "--ple-io", "ram",
+    "--max-context", "262144",
+    "--kv", "int8",
+    "--kv-resident", "20480",
+    "--vram-reserve-mib", "448",
+    "--prefill", "auto:16384",
+    "--spec", "8",
+    "--draft-conf", "0.45",
+    "--pcie-frac", "0"
+  ],
+  "dflash2": {
+    "pack": "@DATA_DIR@/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
+  },
+  "vision": {
+    "exe": "@STRATA_DIR@/build-vision/bin/strata-vision",
+    "mmproj": "@DATA_DIR@/models/mmproj-F16.gguf",
+    "model": "@DATA_DIR@/models/qwen4-35b-a3b-ud-q4kxl-trunk40.gguf"
+  }
+}
