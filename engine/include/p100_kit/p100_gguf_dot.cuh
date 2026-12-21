@@ -4,3 +4,4 @@
 #include "version.h"
 #include "quant/gguf_blocks.h"
 #include "quant/gguf_xmad_mmvq.cuh"
+#include "quant/gguf_iq_xmad.cuh"

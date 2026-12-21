@@ -14,6 +14,9 @@
 
 #if !defined(__HIPCC__)
 #include <cuda_bf16.h>
+#if defined(STRATA_EXPERIMENTAL_SM60)
+#include "p100_kit/p100_planar.cuh"
+#endif
 #endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1827,6 +1830,159 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, co
     df2_reduce_store_cols<R>(acc, lane, ncols, sg, row0 + sub * R);
 }
 
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+// Pascal GP100 (sm_60) cooperative-SMEM Q4_0 HFMA2 & XMAD and Q8_0 XMAD DFlash2 GEMMs.
+// Delegates IEEE-754 bit-packing, XMAD dots, and staging directly to p100-kit (include/p100_kit/quant/df2_q4_hfma2_gemm.cuh).
+template <int WARPS, int R, bool FULL8, bool USE_HFMA2>
+__global__ void __launch_bounds__(WARPS * 32, WARPS == 8 ? 4 : 6)
+gemm4_sm60_p100_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
+    constexpr int SUBS = 8 / R;
+    __shared__ __align__(16) uint4 sx0[8][32];
+    __shared__ __align__(16) uint4 sx1[8][32];
+    __shared__ int sxsum[USE_HFMA2 ? 1 : 8][32];
+    __shared__ float sxd[8][16];
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wi = blockIdx.x * WARPS + warp;
+    const int row_g = (wi / SUBS) * 8, sub = wi % SUBS;
+    const Df2Seg sg = df2_pick(segs, row_g);
+    const int row0 = row_g - sg.row0;
+    const int nb = n_in / 32, steps = nb / 16;
+    const uint2* wq = reinterpret_cast<const uint2*>(sg.q + (size_t) row0 * (n_in / 2)) + lane + sub * R * 32;
+    const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * R * 16;
+    const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
+    const int nc_lim = FULL8 ? 8 : ncols;
+
+    float acc[R][8];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
+
+#pragma unroll 1
+    for (int st = 0; st < steps; ++st) {
+        for (int tc = warp; tc < nc_lim; tc += WARPS) {
+            const int4 x = __ldg(xv + (size_t) tc * (n_in / 16) + st * 32);
+            if constexpr (USE_HFMA2) {
+                uint4 p0, p1;
+                p100::df2::stage_s8x16_to_h2_div128(x, p0, p1);
+                sx0[tc][lane] = p0;
+                sx1[tc][lane] = p1;
+                if ((lane & 1) == 0) sxd[tc][lane >> 1] = 128.0f * __ldg(xd + (size_t) tc * nb + st * 16 + (lane >> 1));
+            } else {
+                uint4 p0, p1;
+                sxsum[tc][lane] = p100::df2::stage_s8x16_to_s16x2(x, p0, p1);
+                sx0[tc][lane] = p0;
+                sx1[tc][lane] = p1;
+                if ((lane & 1) == 0) sxd[tc][lane >> 1] = __ldg(xd + (size_t) tc * nb + st * 16 + (lane >> 1));
+            }
+        }
+        float dw[R];
+        __half2 wh[R][8];
+        uint32_t wu[R][8];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint2 raw = __ldg(wq + (size_t) st * 256 + r * 32);
+            dw[r] = __half2float(__ldg(wd + (size_t) st * 128 + r * 16));
+            if constexpr (USE_HFMA2) p100::df2::unpack_q4_u2_to_h2(raw, wh[r]);
+            else                     p100::df2::unpack_q4_u2_to_u16x2(raw, wu[r]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if constexpr (!FULL8) {
+                if (c >= ncols) break;
+            }
+            const uint4 v0 = sx0[c][lane];
+            const uint4 v1 = sx1[c][lane];
+            const float xsc = sxd[c][lane >> 1];
+            const int xsum8 = USE_HFMA2 ? 0 : (8 * sxsum[c][lane]);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if constexpr (USE_HFMA2) {
+                    acc[r][c] = fmaf(dw[r] * xsc, p100::df2::dot16_q4_hfma2(wh[r], v0, v1), acc[r][c]);
+                } else {
+                    acc[r][c] = fmaf(dw[r] * xsc, (float) (p100::df2::dot16_q4_xmad(wu[r], v0, v1) - xsum8), acc[r][c]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    df2_reduce_store_cols<R>(acc, lane, ncols, sg, row0 + sub * R);
+}
+
+template <int WARPS, int R, bool FULL8>
+__global__ void __launch_bounds__(WARPS * 32, (R <= 2 ? 16 : 8) / WARPS)
+gemm8_sm60_p100_kernel(Df2Segs segs, const int8_t* __restrict__ xq, const float* __restrict__ xd, int n_in, int ncols) {
+    constexpr int SUBS = 8 / R;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wi = blockIdx.x * WARPS + warp;
+    const int row_g = (wi / SUBS) * 8, sub = wi % SUBS;
+    const Df2Seg sg = df2_pick(segs, row_g);
+    const int row0 = row_g - sg.row0;
+    const int nb = n_in / 32, steps = nb / 16;
+    const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane + sub * R * 32;
+    const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * R * 16;
+    const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
+    float acc[R][8];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
+#pragma unroll 1
+    for (int st = 0; st < steps; ++st) {
+        int4 w[R];
+        float dw[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            w[r] = __ldg(wq + (size_t) st * 256 + r * 32);
+            dw[r] = __half2float(__ldg(wd + (size_t) st * 128 + r * 16));
+        }
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if constexpr (!FULL8) {
+                if (c >= ncols) break;
+            }
+            const int4 x = __ldg(xv + (size_t) c * (n_in / 16) + st * 32);
+            const float xsc = __ldg(xd + (size_t) c * nb + st * 16 + (lane >> 1));
+            int isum[R];
+            {
+                const uint32_t xe = p100::s8_even_to_s16x2((uint32_t) x.x), xo = p100::s8_odd_to_s16x2((uint32_t) x.x);
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    isum[r] = p100::xmad2(p100::s8_even_to_s16x2((uint32_t) w[r].x), xe,
+                                          p100::xmad2(p100::s8_odd_to_s16x2((uint32_t) w[r].x), xo, 0));
+            }
+            {
+                const uint32_t xe = p100::s8_even_to_s16x2((uint32_t) x.y), xo = p100::s8_odd_to_s16x2((uint32_t) x.y);
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    isum[r] = p100::xmad2(p100::s8_even_to_s16x2((uint32_t) w[r].y), xe,
+                                          p100::xmad2(p100::s8_odd_to_s16x2((uint32_t) w[r].y), xo, isum[r]));
+            }
+            {
+                const uint32_t xe = p100::s8_even_to_s16x2((uint32_t) x.z), xo = p100::s8_odd_to_s16x2((uint32_t) x.z);
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    isum[r] = p100::xmad2(p100::s8_even_to_s16x2((uint32_t) w[r].z), xe,
+                                          p100::xmad2(p100::s8_odd_to_s16x2((uint32_t) w[r].z), xo, isum[r]));
+            }
+            {
+                const uint32_t xe = p100::s8_even_to_s16x2((uint32_t) x.w), xo = p100::s8_odd_to_s16x2((uint32_t) x.w);
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    isum[r] = p100::xmad2(p100::s8_even_to_s16x2((uint32_t) w[r].w), xe,
+                                          p100::xmad2(p100::s8_odd_to_s16x2((uint32_t) w[r].w), xo, isum[r]));
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                acc[r][c] = fmaf(dw[r] * xsc, (float) isum[r], acc[r][c]);
+        }
+    }
+    df2_reduce_store_cols<R>(acc, lane, ncols, sg, row0 + sub * R);
+}
+#endif
+
 // Clean-room MIT sm_80+ INT8 Tensor Core DFlash2 GEMM (Ampere RTX 3090 + Blackwell RTX 5090 / PRO 5000).
 // Uses PTX mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 matching DFlash2's exact ncols <= 8 shape:
 // each 128-thread CTA owns 16 output rows (two 8-row tiled groups), stages the 512-K activation step in smem (4.5 KB),
@@ -3471,6 +3627,63 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     }
 #else
     (void) prefer_tc;
+#endif
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    static const bool sm60_gemm_ok = [] {
+        const char* e = std::getenv("STRATA_DF2_SM60");
+        if (e != nullptr && e[0] == '0') return false;
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return major == 6 && minor == 0;
+    }();
+    static const int tune4_sm60 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();
+    if (sm60_gemm_ok && g_gemm_variant == 0 && (!mats[0].q4 || tune4_sm60 == 0)) {
+        static const bool hfma2_on = [] {
+            const char* e = std::getenv("STRATA_DF2_HFMA2");
+            const bool yes = e != nullptr && e[0] == '1';
+            if (yes) std::fprintf(stderr, "strata dflash2: Pascal GP100 HFMA2 Q4_0 GEMM active "
+                                          "(STRATA_DF2_HFMA2=1; p100-kit v%s)\n", P100_KIT_VERSION_STRING);
+            return yes;
+        }();
+        if (mats[0].q4) {
+            if (hfma2_on) {
+                if (ncols == 8) {
+                    if (rows <= 640) gemm4_sm60_p100_kernel<4, 1, true, true><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                    else             gemm4_sm60_p100_kernel<8, 2, true, true><<<rows / 16, 256, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                } else {
+                    if (rows <= 640) gemm4_sm60_p100_kernel<4, 1, false, true><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                    else             gemm4_sm60_p100_kernel<8, 2, false, true><<<rows / 16, 256, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                }
+                check("gemm4_sm60_hfma2");
+            } else {
+                if (ncols == 8) {
+                    if (rows <= 640) gemm4_sm60_p100_kernel<4, 1, true, false><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                    else             gemm4_sm60_p100_kernel<8, 2, true, false><<<rows / 16, 256, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                } else {
+                    if (rows <= 640) gemm4_sm60_p100_kernel<4, 1, false, false><<<rows / 4, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                    else             gemm4_sm60_p100_kernel<8, 2, false, false><<<rows / 16, 256, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                }
+                check("gemm4_sm60_xmad");
+            }
+        } else {
+            if (ncols == 8) {
+                if (rows <= 256)      gemm8_sm60_p100_kernel<1, 1, true><<<rows, 32, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                else if (rows <= 640) gemm8_sm60_p100_kernel<2, 2, true><<<rows / 4, 64, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                else                  gemm8_sm60_p100_kernel<2, 4, true><<<rows / 8, 64, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            } else {
+                if (rows <= 256)      gemm8_sm60_p100_kernel<1, 1, false><<<rows, 32, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                else if (rows <= 640) gemm8_sm60_p100_kernel<2, 2, false><<<rows / 4, 64, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                else                  gemm8_sm60_p100_kernel<2, 4, false><<<rows / 8, 64, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            }
+            check("gemm8_sm60_xmad");
+        }
+        return;
+    }
 #endif
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
         static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)

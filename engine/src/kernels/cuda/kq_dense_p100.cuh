@@ -60,6 +60,7 @@ inline int blocks_per_sm() {
 inline int mode() {
     static const int m = [] {
         const char* v = std::getenv("STRATA_KQ_DENSE_P100");
+        if (v == nullptr || v[0] == '\0') v = std::getenv("STRATA_KQ_DENSE_SM60");
         const int x = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
         if (x == 1)
             std::fprintf(stderr, "strata kq_p100: GP100 sm_60 XMAD dense MMVQ active "

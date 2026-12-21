@@ -57,6 +57,8 @@ public:
                                 int64_t T, int64_t N, int64_t K);
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
+    void f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                  float beta, bool from_native);
 
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
     /// X's padded row stride, taken only by STRATA_PF_PAD's path (0 = K).
@@ -114,6 +116,8 @@ public:
 
 private:
     void* handle_ = nullptr;
+    void* handle_nows_ = nullptr;
+    void* ensure_handle_nows();
     void* stream_ = nullptr;
     uint16_t* scratch_ = nullptr;
     int64_t scratch_elems_ = 0;

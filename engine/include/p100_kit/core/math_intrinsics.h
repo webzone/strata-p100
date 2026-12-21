@@ -73,12 +73,45 @@ static __device__ __forceinline__ void s8x4_to_h2(uint32_t u, __half2& lo, __hal
     hi = __hadd2(*reinterpret_cast<const __half2*>(&b), neg_bias);
 }
 
+// Convert 4 packed signed int8 bytes in `u` into two exact __half2 vectors in [-1.0 .. +127/128] (s / 128.0).
+// Uses bias +8.0 (0x4800) + 1.0 (XOR 0x80) = +9.0 (0x4880), subtracting 9.0 via __hsub2.
+static __device__ __forceinline__ void s8x4_to_h2_div128(uint32_t u, __half2& lo, __half2& hi) {
+    const uint32_t x = u ^ 0x80808080u;
+    const uint32_t a = prmt(x, 0x48004800u, 0x5150u);
+    const uint32_t b = prmt(x, 0x48004800u, 0x5352u);
+    const uint32_t c9_u = 0x48804880u;   // +9.0h
+    const __half2 c9 = *reinterpret_cast<const __half2*>(&c9_u);
+    lo = __hsub2(*reinterpret_cast<const __half2*>(&a), c9);
+    hi = __hsub2(*reinterpret_cast<const __half2*>(&b), c9);
+}
+
 // Convert two XOR-0x80-biased int8 values in low bytes of each 16-bit lane (`pair_lo16`)
 // into exact FP16 (s / 128.0) in [-1.0 .. +127/128]. Safe for long __hfma2 chains without FP16 overflow.
 static __device__ __forceinline__ __half2 s8_pair_to_h2_div128(uint32_t pair_lo16) {
     const uint32_t bits = pair_lo16 | 0x48004800u;   // FP16 8.0 + u/128
     const __half2 h = *reinterpret_cast<const __half2*>(&bits);
     return __hsub2(h, __float2half2_rn(9.0f));
+}
+
+// ---- I-quant sign unpacking and branchless 4-lane byte negation (IQ2_XXS / IQ2_XS / IQ3_XXS / IQ3_S / IQ2_S) --
+// Unpacks 7-bit sign code `s` into an even-parity 8-bit sign mask broadcast across all 4 bytes (`s8 * 0x01010101u`).
+// Matches GGML's unpack_ksigns(v) so (sg & 0x08040201u) and (sg & 0x80402010u) test bits 0..3 and 4..7 per byte lane.
+static __device__ __forceinline__ uint32_t unpack_ksigns_u8(uint8_t s) {
+    const uint32_t v = static_cast<uint32_t>(s) & 0x7Fu;
+    const uint32_t s8 = v | ((static_cast<uint32_t>(__popc(v)) & 1u) << 7);
+    return s8 * 0x01010101u;
+}
+
+// Branchless 4-lane signed byte negation: negates lane i iff byte i of `mask_nonzero` is non-zero.
+static __device__ __forceinline__ uint32_t apply_iq_signs4(uint32_t grid4, uint32_t mask_nonzero) {
+    const uint32_t m = static_cast<uint32_t>(__vcmpne4(static_cast<int>(mask_nonzero), 0));
+    return static_cast<uint32_t>(__vsub4(static_cast<int>(grid4 ^ m), static_cast<int>(m)));
+}
+
+// Zero-padding XOR-swizzled uint4 SMEM slot index for 32-elem block `lb` and chunk `i` (0..3).
+// Eliminates 32-bank conflicts on 128-bit LDS.128 without extra shared memory padding.
+static __device__ __forceinline__ int swz_b32_u4_4(int lb, int i) {
+    return lb * 4 + (i ^ ((lb >> 1) & 3));
 }
 
 // Convert two 4-bit unsigned nibbles in low bytes of each 16-bit lane (`pair_lo16`)

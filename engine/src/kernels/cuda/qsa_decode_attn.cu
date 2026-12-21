@@ -10,6 +10,9 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#include "qsa_attn_p100.cuh"
+#endif
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
@@ -2465,6 +2468,19 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         std::exit(1);
     }
     cudaStream_t st = (cudaStream_t) stream;
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    if constexpr ((G == 8 || G == 12) && HD == 256 && KV_Q8_GROUP == 64) {
+        if (attn_kv_mode(pools) == 1 && !lane_cell_attn() && p100_attn::sm60_hfma2_attn_enabled()) {
+            p100_attn::launch_sm60_hfma2_batch<G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, st);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "qsa_decode_attn_batch (p100_hfma2): %s\n", cudaGetErrorString(e));
+                std::exit(1);
+            }
+            return;
+        }
+    }
+#endif
     launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
     launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
     const cudaError_t e = cudaGetLastError();
@@ -2755,6 +2771,11 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     // pre-sm_75 / gfx103x kernel, the gfx906 swizzle): there each row goes through that call, one launch per row.
     static const bool lane_cell_rows = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
     bool per_row = lane_cell_rows;
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    if constexpr ((G == 8 || G == 12) && HD == 256 && KV_Q8_GROUP == 64) {
+        if (kv_mode == 1 && p100_attn::sm60_hfma2_attn_enabled()) per_row = true;
+    }
+#endif
     for (int64_t r = 0; !per_row && r < n_q; ++r) {
         if (!rows.p[r].page_table || attn_kv_mode(rows.p[r]) != kv_mode) per_row = true;
     }
@@ -2837,6 +2858,19 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv);
     cudaStream_t st = (cudaStream_t) stream;
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    if constexpr ((G == 8 || G == 12) && HD == 256 && KV_Q8_GROUP == 64) {
+        if (kv_mode == 1 && !lane_cell_attn() && p100_attn::sm60_hfma2_attn_enabled()) {
+            p100_attn::launch_sm60_hfma2_batch<G>(q, pools, ids, step, cap, s, scratch, attn, 1, st);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "qsa_decode_attn (p100_hfma2): %s\n", cudaGetErrorString(e));
+                std::exit(1);
+            }
+            return;
+        }
+    }
+#endif
 #if !defined(__HIPCC__)
     if (kv_mode == 1 && attn_v3_on())
         launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, step, (int) s.n_head_kv,

@@ -876,8 +876,12 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     int eff_head_type = head->type();
     int64_t eff_row_bytes = row_bytes;
 #ifdef STRATA_DF2_Q4_HEAD
+    static const bool df2_head_q4_sm60 = [] {
+        const char* v = std::getenv("STRATA_DF2_HEAD_Q4");
+        return v != nullptr && v[0] == '1';
+    }();
     if (!vocab.empty() && dhead_ != nullptr && !dhead_shared_ && eff_head_type != GGML_Q4_0 && (N_ % 32) == 0 &&
-        (r9700_q4_draft_part("STRATA_R9700_Q4_DF2_HEAD_Q4", true) || strata::core::kqp_amd_active())) {
+        (df2_head_q4_sm60 || r9700_q4_draft_part("STRATA_R9700_Q4_DF2_HEAD_Q4", true) || strata::core::kqp_amd_active())) {
         const size_t in_rb = (size_t) row_bytes;
         const size_t out_rb = (size_t) (N_ / 32) * 18;
         if (out_rb < in_rb) {

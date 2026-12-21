@@ -1,4 +1,7 @@
 #include "strata/core/native_dense.hpp"
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+#include "p100_kit/quant/planar_repack.cuh"
+#endif
 #include "strata/core/dense_arena.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/run_manifest.hpp"
@@ -109,6 +112,16 @@ bool hc_q8_inject_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8_INJECT"); return v && v[0] == '1'; }();
     return on;
 }
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+static bool hc_q8_packed_sm60() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GR_Q8_SM60");
+        const int m = v ? std::atoi(v) : 0;
+        return m == 12 || m == 13;
+    }();
+    return on;
+}
+#endif
 bool hc_q8_name(const std::string& name) {
     if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;   // S25: the final mixer too
     if (name.rfind("blk.", 0) != 0) return false;
@@ -353,7 +366,12 @@ void NativeDense::release() {
             for (void*& b : cl)
                 if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
-    for (const void* p : hc_soa_keys_) strata::kernels::fused_gr_hc_soa128_unregister(p);
+    for (const void* p : hc_soa_keys_) {
+        strata::kernels::fused_gr_hc_soa128_unregister(p);
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+        strata::kernels::fused_gr_hc_q8p_sm60_unregister(p);
+#endif
+    }
     if (scratch_) cudaFree(scratch_);
     for (void* p : weights_) cudaFree(p);
     scratch_ = nullptr;
@@ -666,17 +684,38 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     if (tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1 || ref.ne0 % 32 != 0) {
                         err = "native dense (STRATA_HC_Q8): incompatible matrix " + tensor.name; return false;
                     }
-                    const uint64_t bytes = (uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1;
+                    const uint64_t nb = (uint64_t) ref.ne0 / 32 * (uint64_t) ref.ne1;
+                    const uint64_t bytes = nb * 34;
                     void* p = nullptr;
                     std::vector<uint8_t> q8;
-                    if (f32_inject) q8 = q8_0_of((const float*) gguf.tensor_data(tensor), (uint64_t) ref.ne0 * (uint64_t) ref.ne1);
+                    const void* upload_src = nullptr;
+                    if (f32_inject) {
+                        q8 = q8_0_of((const float*) gguf.tensor_data(tensor), (uint64_t) ref.ne0 * (uint64_t) ref.ne1);
+                        upload_src = q8.data();
+                    }
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+                    else if (hc_q8_packed_sm60() && (tensor.name.ends_with("_down.weight") || tensor.name.ends_with("_up.weight"))) {
+                        q8.resize((size_t) bytes);
+                        p100::planar::pack_q8_0_tight_host((const uint8_t*) gguf.tensor_data(tensor), q8.data(), (std::size_t) nb);
+                        upload_src = q8.data();
+                    }
+#endif
+                    else {
+                        upload_src = gguf.tensor_data(tensor);
+                    }
                     DevicePtr hc_own;
                     if (alloc_weight(bytes, p, hc_own) != cudaSuccess ||
-                        cudaMemcpy(p, f32_inject ? (const void*) q8.data() : gguf.tensor_data(tensor), bytes,
-                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                        cudaMemcpy(p, upload_src, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                         err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
                     }
                     ref.hc_q8 = p;
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+                    if (!f32_inject && hc_q8_packed_sm60() &&
+                        (tensor.name.ends_with("_down.weight") || tensor.name.ends_with("_up.weight"))) {
+                        strata::kernels::fused_gr_hc_q8p_sm60_register(p);
+                        hc_soa_keys_.push_back(p);
+                    }
+#endif
                     if (hc_own) weights_.push_back(hc_own.release());
                     hc_q8_bytes += bytes;
                     ++hc_q8_count;
@@ -706,14 +745,40 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (skipped) {
                     std::vector<uint16_t> host;
                     if (!table.read_bf16_host(name, host, err)) return false;
-                    const std::vector<uint8_t> q8 = q8_0_of_bf16(host.data(), (uint64_t) host.size());
+                    std::vector<uint8_t> q8 = q8_0_of_bf16(host.data(), (uint64_t) host.size());
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+                    if (hc_q8_packed_sm60()) {
+                        std::vector<uint8_t> pk((size_t) bytes);
+                        p100::planar::pack_q8_0_tight_host(q8.data(), pk.data(), (std::size_t) nb);
+                        q8.swap(pk);
+                    }
+#endif
                     if (cudaMemcpy(p, q8.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                         err = "native dense (STRATA_HC_Q8) upload " + name; return false;
                     }
                 } else {
                     strata::kernels::fused_gr_quantize_q8_0((const uint16_t*) ref.data, (uint8_t*) p, (int64_t) nb, nullptr);
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+                    if (hc_q8_packed_sm60()) {
+                        std::vector<uint8_t> tmp((size_t) bytes), pk((size_t) bytes);
+                        cudaDeviceSynchronize();
+                        if (cudaMemcpy(tmp.data(), p, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            err = "native dense (STRATA_HC_Q8) pack readback " + name; return false;
+                        }
+                        p100::planar::pack_q8_0_tight_host(tmp.data(), pk.data(), (std::size_t) nb);
+                        if (cudaMemcpy(p, pk.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                            err = "native dense (STRATA_HC_Q8) pack upload " + name; return false;
+                        }
+                    }
+#endif
                 }
                 ref.hc_q8 = p;
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+                if (hc_q8_packed_sm60()) {
+                    strata::kernels::fused_gr_hc_q8p_sm60_register(p);
+                    hc_soa_keys_.push_back(p);
+                }
+#endif
                 hc_q8_bytes += bytes;
                 ++hc_q8_count;
                 allocated += arena_on ? dense_arena_align_up(bytes) : alloc_bytes(bytes);

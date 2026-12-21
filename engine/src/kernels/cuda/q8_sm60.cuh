@@ -1,33 +1,31 @@
-// src/kernels/cuda/q8_sm60.cuh - a Q8_0 decode GEMV for Pascal GP100 (compute capability 6.0), opt-in with
-// STRATA_Q8_SM60=1.  Included by native_mmvq.cu, and by a standalone parity/speed check, so both run this code.
+// src/kernels/cuda/q8_sm60.cuh - Layer-2 Strata packed Q8_0 [qs | d] decode GEMV on Tesla P100 (sm_60).
 //
-// Reads the packed planes of STRATA_Q8_PACKED (the SAME int8 values row-major, n_in bytes per row, then one fp16 scale
-// per 32 of them) for every Q8_0 dense matrix and the head, whatever their shape.  Why the packed kernel above is slow
-// on a GP100 die (measured on PH402, 1050 MHz: ~137 GB/s for the dense projections, ~160 for the head, against
-// 220-270 for this layout): one workgroup per row, eight bytes per thread per pass and a __syncthreads() per row - a
-// 2560-wide row is 80 blocks, so the reduction costs more than the row - and the window's activations read as single
-// ints, because a q8_1 block is 36 bytes and its values start at byte 4.
-//
-// Here:
-//   * a workgroup first copies the window's activations into shared memory as an int8 plane per column and a float
-//     scale per 32 (once; the workgroup then loops over rows), so every activation read is a 16-byte shared load;
-//   * TPR threads own a row (a whole warp for n_in >= 2048, a half or a quarter for narrower rows) and read its
-//     weights 16 bytes at a time through the read-only cache; the dot of 4 ints is STRATA_DP4A (vmad on sm_60);
-//   * the sum is a shuffle within those TPR lanes - no shared memory, no barrier per row.
-// The per-32 products are added in another order than the exact kernels', so outputs are not bitwise theirs (float
-// rounding only; the int8 dots are exact).
+// Delegates K-tiled XOR-swizzled SMEM HFMA2 and bit-exact XMAD GEMV directly to p100-kit
+// (include/p100_kit/quant/planar_hfma2_gemv.cuh). Zero duplicate kernel code.
+// Included by native_mmvq.cu inside namespace strata::kernels (p100_planar.cuh included at file scope).
 #pragma once
 
 #include "strata/core/emulate.hpp"
 
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
 namespace q8sm60 {
 
 constexpr int THREADS = 256;
-constexpr std::size_t MAX_SMEM = 48 * 1024;   // a Pascal workgroup's static + dynamic limit
-constexpr int MAX_COLS = 8;                        // columns of one launch (a window of 9..16 rows runs in passes)
+constexpr std::size_t MAX_SMEM = 48 * 1024;   // Pascal workgroup shared memory limit
+constexpr int MAX_COLS = 8;                   // columns per launch (9..16 run in passes)
 
 inline std::size_t smem_bytes(int ncols, int n_in) {
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    const int nb = n_in / 32;
+    const int tpr = (n_in >= 4096) ? 32 : (n_in >= 1024 ? 16 : 8);
+    return p100::planar::q8_inplace_smem_bytes(ncols, p100::planar::q8_inplace_tile_b(nb, ncols, tpr));
+#else
     return std::size_t(ncols) * std::size_t(n_in) + std::size_t(ncols) * std::size_t(n_in / 32) * sizeof(float);
+#endif
 }
 
 inline std::size_t device_max_smem() {
@@ -50,90 +48,28 @@ inline std::size_t device_max_smem() {
     return cache[dev];
 }
 
-template<int NCOLS, int TPR>
-__launch_bounds__(THREADS)
-__global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl, const Q81Block* __restrict__ x,
-                       float* __restrict__ y, int n_in, int n_out) {
-    extern __shared__ int4 q8sm60_smem[];
-    int8_t* sx = reinterpret_cast<int8_t*>(q8sm60_smem);                         // [NCOLS][n_in]
-    float* sd = reinterpret_cast<float*>(sx + std::size_t(NCOLS) * n_in);       // [NCOLS][n_in / 32]
-    const int nb = n_in / 32;
-    for (int b = int(threadIdx.x); b < NCOLS * nb; b += THREADS) {               // column j = b / nb, block b % nb
-        const Q81Block* xb = x + b;
-        const int* src = reinterpret_cast<const int*>(xb->qs);
-        int* dst = reinterpret_cast<int*>(sx + std::size_t(b) * 32);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) dst[i] = src[i];
-        sd[b] = __low2float(xb->ds);
-    }
-    __syncthreads();
-
-    constexpr int RPB = THREADS / TPR;
-    const int lane = int(threadIdx.x) % TPR;
-    const int rloc = int(threadIdx.x) / TPR;
-    const int nch = n_in / 16;                                                   // 16-byte chunks, two per block
-    const int groups = (n_out + RPB - 1) / RPB;
-    for (int g = int(blockIdx.x); g < groups; g += int(gridDim.x)) {
-        const int row = g * RPB + rloc;
-        float acc[NCOLS];
-#pragma unroll
-        for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
-        if (row < n_out) {
-            const int4* w = reinterpret_cast<const int4*>(qs + std::size_t(row) * n_in);
-            const half* d = dpl + std::size_t(row) * nb;
-            for (int c = lane; c < nch; c += TPR) {
-                const int4 wv = __ldg(w + c);
-                const float dw = __half2float(d[c >> 1]);
-#pragma unroll
-                for (int j = 0; j < NCOLS; ++j) {
-                    const int4 xv = reinterpret_cast<const int4*>(sx + std::size_t(j) * n_in)[c];
-                    int s = STRATA_DP4A(wv.x, xv.x, 0);
-                    s = STRATA_DP4A(wv.y, xv.y, s);
-                    s = STRATA_DP4A(wv.z, xv.z, s);
-                    s = STRATA_DP4A(wv.w, xv.w, s);
-                    acc[j] += dw * sd[j * nb + (c >> 1)] * float(s);
-                }
-            }
+inline bool hfma2_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_Q8_SM60_HFMA2");
+        if (e != nullptr && e[0] != '\0') return e[0] != '0';
+        int dev = 0, maj = 0, mnr = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            return maj == 6 && mnr == 0;
         }
-#pragma unroll
-        for (int j = 0; j < NCOLS; ++j) {                                       // every lane takes part, row or not
-            float v = acc[j];
-#pragma unroll
-            for (int o = TPR / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, TPR);
-            if (lane == 0 && row < n_out) y[std::size_t(j) * n_out + row] = v;
-        }
-    }
+        return false;
+    }();
+    return on;
 }
 
-// One workgroup per SM would leave too few rows in flight on a 48-SM die; four per SM is what Pascal measured best,
-// and six per SM measured best on Volta's 80 SMs (STRATA_Q8_SM60_BPS overrides it).
 inline int blocks_per_sm() {
     static const int env = [] {
         const char* e = std::getenv("STRATA_Q8_SM60_BPS");
         return e ? std::atoi(e) : 0;
     }();
     if (env > 0) return env;
-#if !defined(__HIPCC__)
-    static int cache[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        cudaGetLastError();
-        return 4;
-    }
-    if (cache[dev] == 0) {
-        int major = 0, minor = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-            cache[dev] = ::strata::cc_of(major, minor) == 70 ? 6 : 4;
-        } else {
-            cudaGetLastError();
-            return 4;
-        }
-    }
-    return cache[dev];
-#else
-    return 4;
-#endif
+    return 8;
 }
 
 inline int sm_count() {
@@ -141,7 +77,7 @@ inline int sm_count() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         cudaGetLastError();
-        return 48;
+        return 56;
     }
     if (cache[dev] == 0) {
         int n = 0;
@@ -149,73 +85,31 @@ inline int sm_count() {
             cache[dev] = n;
         } else {
             cudaGetLastError();
-            cache[dev] = 48;
+            cache[dev] = 56;
         }
     }
     return cache[dev];
 }
 
-template<int NCOLS, int TPR>
-inline bool configure_smem(std::size_t smem) {
-    static std::size_t configured[64] = {};
-    static bool carveout_done[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        cudaGetLastError();
-        return smem <= MAX_SMEM;
-    }
-    if (!carveout_done[dev]) {
-#if !defined(__HIPCC__)
-        (void) cudaFuncSetAttribute(kernel<NCOLS, TPR>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaGetLastError();
-#endif
-        carveout_done[dev] = true;
-    }
-    if (smem > MAX_SMEM && smem > configured[dev]) {
-        if (cudaFuncSetAttribute(kernel<NCOLS, TPR>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)) != cudaSuccess) {
-            cudaGetLastError();
-            return false;
-        }
-        configured[dev] = smem;
-    }
-    return true;
-}
-
-template<int NCOLS, int TPR>
-bool launch_one(const int8_t* qs, const half* d, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
-    const std::size_t smem = smem_bytes(NCOLS, n_in);
-    if (!configure_smem<NCOLS, TPR>(smem)) return false;
-    constexpr int RPB = THREADS / TPR;
-    const int groups = (n_out + RPB - 1) / RPB;
-    const int grid = (std::min)(groups, sm_count() * blocks_per_sm());
-    kernel<NCOLS, TPR><<<unsigned(grid), THREADS, smem, s>>>(qs, d, x, y, n_in, n_out);
-    return true;
-}
-
-template<int NCOLS>
-bool launch_cols(const int8_t* qs, const half* d, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
-    if (n_in >= 2048) return launch_one<NCOLS, 32>(qs, d, x, y, n_in, n_out, s);
-    else if (n_in >= 1024) return launch_one<NCOLS, 16>(qs, d, x, y, n_in, n_out, s);
-    else return launch_one<NCOLS, 8>(qs, d, x, y, n_in, n_out, s);
-}
-
-// false: a shape this kernel does not take (the caller runs its usual kernel)
 inline bool launch(const int8_t* qs, const half* d, const Q81Block* x, float* y, int n_in, int n_out, int ncols,
                    cudaStream_t s) {
-    if (n_in % 32 != 0 || n_in < 128 || ncols < 1 || ncols > MAX_COLS || smem_bytes(ncols, n_in) > device_max_smem()) return false;
-    switch (ncols) {
-        case 1: return launch_cols<1>(qs, d, x, y, n_in, n_out, s);
-        case 2: return launch_cols<2>(qs, d, x, y, n_in, n_out, s);
-        case 3: return launch_cols<3>(qs, d, x, y, n_in, n_out, s);
-        case 4: return launch_cols<4>(qs, d, x, y, n_in, n_out, s);
-        case 5: return launch_cols<5>(qs, d, x, y, n_in, n_out, s);
-        case 6: return launch_cols<6>(qs, d, x, y, n_in, n_out, s);
-        case 7: return launch_cols<7>(qs, d, x, y, n_in, n_out, s);
-        default: return launch_cols<8>(qs, d, x, y, n_in, n_out, s);
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    static bool said = false;
+    const bool use_hfma2 = hfma2_on();
+    if (!said) {
+        said = true;
+        std::fprintf(stderr, "strata q8_sm60: GP100 K-tiled Q8_0 [qs|d] %s GEMV active (p100-kit v%s)\n",
+                     use_hfma2 ? "HFMA2" : "XMAD", P100_KIT_VERSION_STRING);
     }
+    return p100::planar::launch_q8_inplace_gemv(qs, d, x, y, n_in, n_out, ncols, use_hfma2,
+                                                sm_count() * blocks_per_sm(), s);
+#else
+    (void) qs; (void) d; (void) x; (void) y; (void) n_in; (void) n_out; (void) ncols; (void) s;
+    return false;
+#endif
 }
 
-// GGUF Q8_0 blocks (34 bytes, 2-byte aligned) -> the packed planes, on the device (the head's 0.6 GiB stays off the host)
+// GGUF Q8_0 blocks (34 bytes, 2-byte aligned) -> packed [qs | d] planes on device.
 __global__ void pack_kernel(const Q80Block* __restrict__ blocks, int8_t* __restrict__ qs, half* __restrict__ d,
                             std::size_t count) {
     const std::size_t b = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -228,4 +122,4 @@ __global__ void pack_kernel(const Q80Block* __restrict__ blocks, int8_t* __restr
     d[b] = src.d;
 }
 
-} // namespace q8sm60
+}  // namespace q8sm60

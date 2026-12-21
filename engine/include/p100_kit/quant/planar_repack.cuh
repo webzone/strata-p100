@@ -76,6 +76,30 @@ inline void unpack_q4_host(const PlanarLayout& L, const uint8_t* src_q4p, uint8_
     }
 }
 
+// Zero-overhead tight in-place Q8_0 repack: [d:2B, qs:32B]*n_blocks -> [qs: n_blocks*32B | d: n_blocks*2B].
+// Preserves exact byte size (n_blocks * 34 B, +0 MiB VRAM) while aligning every 32B weight row to 16B for LDG.128.
+inline void pack_q8_0_tight_host(const uint8_t* src, uint8_t* dst, std::size_t n_blocks) {
+    uint8_t* qs = dst;
+    uint8_t* ds = dst + n_blocks * 32u;
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* s = src + b * 34u;
+        ds[2 * b + 0] = s[0];
+        ds[2 * b + 1] = s[1];
+        std::memcpy(qs + b * 32u, s + 2u, 32u);
+    }
+}
+
+inline void unpack_q8_0_tight_host(const uint8_t* src, uint8_t* dst, std::size_t n_blocks) {
+    const uint8_t* qs = src;
+    const uint8_t* ds = src + n_blocks * 32u;
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        uint8_t* d = dst + b * 34u;
+        d[0] = ds[2 * b + 0];
+        d[1] = ds[2 * b + 1];
+        std::memcpy(d + 2u, qs + b * 32u, 32u);
+    }
+}
+
 #if defined(__CUDACC__)
 #include <cuda_runtime.h>
 

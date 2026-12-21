@@ -5,3 +5,4 @@
 #include "quant/planar_layout.h"
 #include "quant/planar_repack.cuh"
 #include "quant/planar_hfma2_gemv.cuh"
+#include "quant/df2_q4_hfma2_gemm.cuh"
